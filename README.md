@@ -38,7 +38,7 @@ Native [Omarchy](https://omarchy.org/) shell bar plugin for controlling the **AS
 Install directly from Git using the Omarchy plugin CLI:
 
 ```bash
-omarchy plugin add https://github.com/<your-github-username>/omarchy-animatrix.git --enable
+omarchy plugin add https://github.com/magillus/omarchy-animatrix.git --enable
 ```
 
 ### Update
