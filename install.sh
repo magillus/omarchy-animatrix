@@ -8,9 +8,9 @@ DEST_DIR="$HOME/.config/omarchy/plugins/$PLUGIN_ID"
 
 omarchy plugin validate "$SRC_DIR"
 
-mkdir -p "$HOME/.config/omarchy/plugins"
-rm -rf "$DEST_DIR"
-cp -a "$SRC_DIR" "$DEST_DIR"
+mkdir -p "$DEST_DIR"
+# Copy in-place so omarchy-shell's directory watcher keeps its inode and hot-reloads cleanly.
+cp -a "$SRC_DIR/." "$DEST_DIR/"
 rm -rf "$DEST_DIR/.git" "$DEST_DIR/tests/__pycache__"
 
 omarchy plugin validate "$DEST_DIR"
