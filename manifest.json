@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "mati.animatrix",
+  "name": "AniMe Matrix",
+  "version": "1.0.0",
+  "author": "mati",
+  "license": "MIT",
+  "description": "Change ASUS ROG G14 AniMe Matrix lid animations, backgrounds, brightness, and power behavior from the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "AniMe Matrix",
+    "description": "Switch ASUS G14 AniMe Matrix lid animations and backgrounds",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "autoRestore": true
+    },
+    "schema": [
+      {
+        "key": "autoRestore",
+        "type": "boolean",
+        "label": "Restore last animation on startup",
+        "defaultValue": true
+      }
+    ]
+  }
+}

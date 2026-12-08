@@ -1,0 +1,1081 @@
+#!/usr/bin/env python3
+"""Backend controller for the Omarchy ASUS G14 AniMe Matrix plugin."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+USER_ASSETS_DIR = Path(
+    os.environ.get("ANIMATRIX_USER_DIR", os.path.expanduser("~/.config/omarchy/animatrix"))
+)
+SYSTEM_ASSETS_DIR = Path(
+    os.environ.get("ANIMATRIX_SYSTEM_DIR", "/usr/share/asusd/anime")
+)
+STATE_DIR = Path(
+    os.environ.get(
+        "ANIMATRIX_STATE_DIR",
+        os.path.join(
+            os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+            "omarchy-animatrix",
+        ),
+    )
+)
+CACHE_DIR = Path(
+    os.environ.get(
+        "ANIMATRIX_CACHE_DIR",
+        os.path.join(
+            os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
+            "omarchy-animatrix",
+        ),
+    )
+)
+STATE_FILE = STATE_DIR / "state.json"
+PID_FILE = STATE_DIR / "player.pid"
+
+ASUSCTL_BIN = os.environ.get("ANIMATRIX_ASUSCTL_BIN") or shutil.which("asusctl") or "asusctl"
+BUSCTL_BIN = os.environ.get("ANIMATRIX_BUSCTL_BIN") or shutil.which("busctl") or "busctl"
+MAGICK_BIN = os.environ.get("ANIMATRIX_MAGICK_BIN") or shutil.which("magick") or ""
+FILE_SELECT_BIN = os.environ.get("ANIMATRIX_FILE_SELECT_BIN") or shutil.which("omarchy-file-select") or ""
+
+SUPPORTED_EXTENSIONS = {".gif", ".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+MAX_ASSETS = 500
+PIXEL_MAX_WIDTH = 74
+PIXEL_MAX_HEIGHT = 36
+
+BRIGHTNESS_LEVELS = ["off", "low", "med", "high"]
+BUILTIN_CHOICES = {
+    "boot": ["GlitchConstruction", "StaticEmergence"],
+    "awake": ["BinaryBannerScroll", "RogLogoGlitch"],
+    "sleep": ["BannerSwipe", "Starfield"],
+    "shutdown": ["GlitchOut", "SeeYa"],
+}
+
+CATEGORY_ORDER = ["mine", "rog", "gaming", "music", "trend", "festive", "custom", "gu604"]
+
+
+def ensure_dirs() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    USER_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+def load_state() -> dict[str, Any]:
+    defaults: dict[str, Any] = {
+        "activePath": "",
+        "activeName": "",
+        "activeMode": "builtin",
+        "activeKind": "builtin",
+        "scale": 1.0,
+        "angle": 0.0,
+        "xPos": 0.0,
+        "yPos": 0.0,
+        "mediaBright": 1.0,
+    }
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            defaults.update(data)
+    except (OSError, ValueError):
+        pass
+    return defaults
+
+
+def save_state(state: dict[str, Any]) -> None:
+    ensure_dirs()
+    tmp = STATE_DIR / f"state.json.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def read_pid() -> int | None:
+    try:
+        raw = PID_FILE.read_text(encoding="utf-8").strip()
+        pid = int(raw)
+        return pid if pid > 1 else None
+    except (OSError, ValueError):
+        return None
+
+
+def is_asusctl_process(pid: int) -> bool:
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    if not cmdline:
+        return False
+    parts = [p.decode("utf-8", errors="ignore") for p in cmdline.split(b"\x00") if p]
+    joined = " ".join(parts)
+    return "asusctl" in joined and "anime" in joined
+
+
+def is_player_running() -> bool:
+    pid = read_pid()
+    if pid is None:
+        return False
+    return is_asusctl_process(pid)
+
+
+def stop_player() -> None:
+    pid = read_pid()
+    if pid is not None and is_asusctl_process(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and is_asusctl_process(pid):
+            time.sleep(0.03)
+        if is_asusctl_process(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    try:
+        PID_FILE.unlink()
+    except OSError:
+        pass
+
+
+def inspect_media(path: Path) -> dict[str, Any]:
+    ext = path.suffix.lower()
+    kind = "gif" if ext == ".gif" else "image"
+    width = 0
+    height = 0
+    is_greyscale = False
+
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(32)
+        if ext == ".gif" and len(hdr) >= 10 and hdr[:6] in (b"GIF87a", b"GIF89a"):
+            width, height = struct.unpack("<HH", hdr[6:10])
+        elif ext == ".png" and len(hdr) >= 26 and hdr[:8] == b"\x89PNG\r\n\x1a\n":
+            width, height = struct.unpack(">II", hdr[16:24])
+            bit_depth = hdr[24]
+            color_type = hdr[25]
+            is_greyscale = bit_depth == 8 and color_type in (0, 4)
+    except OSError:
+        pass
+
+    if kind == "gif":
+        recommended = (
+            "pixel"
+            if (0 < width <= PIXEL_MAX_WIDTH and 0 < height <= PIXEL_MAX_HEIGHT)
+            else "scaled"
+        )
+    else:
+        recommended = (
+            "pixel"
+            if (
+                ext == ".png"
+                and is_greyscale
+                and 0 < width <= PIXEL_MAX_WIDTH
+                and 0 < height <= PIXEL_MAX_HEIGHT
+            )
+            else "scaled"
+        )
+
+    return {
+        "kind": kind,
+        "width": width,
+        "height": height,
+        "isGreyscale": is_greyscale,
+        "recommendedMode": recommended,
+    }
+
+
+def pretty_name(path: Path) -> str:
+    stem = path.stem
+    stem = re.sub(r"_GU\d+$", "", stem, flags=re.IGNORECASE)
+    stem = re.sub(r"[_-]+", " ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip()
+    return stem or path.name
+
+
+def category_for(path: Path, is_user: bool) -> str:
+    if is_user:
+        return "mine"
+    try:
+        rel = path.relative_to(SYSTEM_ASSETS_DIR)
+        parts = rel.parts[:-1]
+        if len(parts) >= 2 and parts[0].lower() == "asus":
+            return parts[1].lower()
+        if len(parts) >= 1:
+            return parts[0].lower()
+    except ValueError:
+        pass
+    return "custom"
+
+
+def list_assets() -> dict[str, Any]:
+    ensure_dirs()
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def scan_dir(base: Path, is_user: bool) -> None:
+        if not base.is_dir():
+            return
+        for root_dir, dirnames, filenames in os.walk(base):
+            dirnames.sort()
+            for fname in sorted(filenames):
+                if len(items) >= MAX_ASSETS:
+                    return
+                if fname.startswith("."):
+                    continue
+                p = Path(root_dir) / fname
+                if p.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                    continue
+                if not p.is_file():
+                    continue
+                try:
+                    resolved = str(p.resolve())
+                except OSError:
+                    continue
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                meta = inspect_media(p)
+                items.append(
+                    {
+                        "path": resolved,
+                        "previewUrl": Path(resolved).as_uri(),
+                        "name": pretty_name(p),
+                        "fileName": p.name,
+                        "category": category_for(p, is_user),
+                        "kind": meta["kind"],
+                        "width": meta["width"],
+                        "height": meta["height"],
+                        "recommendedMode": meta["recommendedMode"],
+                        "isUser": is_user,
+                    }
+                )
+
+    scan_dir(USER_ASSETS_DIR, True)
+    scan_dir(SYSTEM_ASSETS_DIR, False)
+
+    def sort_key(item: dict[str, Any]) -> tuple[int, str, str]:
+        cat = item["category"]
+        idx = CATEGORY_ORDER.index(cat) if cat in CATEGORY_ORDER else len(CATEGORY_ORDER)
+        return (idx, cat, item["name"].lower())
+
+    items.sort(key=sort_key)
+
+    categories: list[str] = []
+    for item in items:
+        if item["category"] not in categories:
+            categories.append(item["category"])
+
+    return {
+        "userDir": str(USER_ASSETS_DIR),
+        "categories": categories,
+        "items": items,
+    }
+
+
+def query_dbus_props() -> tuple[bool, dict[str, Any], str]:
+    try:
+        proc = subprocess.run(
+            [
+                BUSCTL_BIN,
+                "--json=short",
+                "call",
+                "xyz.ljones.Asusd",
+                "/xyz/ljones/aura/anime",
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                "s",
+                "xyz.ljones.Anime",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+    except OSError as exc:
+        return False, {}, str(exc)
+    except subprocess.TimeoutExpired:
+        return False, {}, "Timed out querying asusd over D-Bus"
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip() or "asusd anime interface unavailable"
+        return False, {}, err
+
+    try:
+        payload = json.loads(proc.stdout)
+        props = payload["data"][0]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        return False, {}, f"Unexpected D-Bus payload: {exc}"
+
+    def prop(name: str, default: Any) -> Any:
+        entry = props.get(name)
+        if isinstance(entry, dict) and "data" in entry:
+            return entry["data"]
+        return default
+
+    raw_bright = int(prop("Brightness", 2))
+    raw_bright = max(0, min(3, raw_bright))
+    raw_builtins = prop(
+        "BuiltinAnimations",
+        ["GlitchConstruction", "BinaryBannerScroll", "BannerSwipe", "GlitchOut"],
+    )
+    if not isinstance(raw_builtins, list) or len(raw_builtins) < 4:
+        raw_builtins = ["GlitchConstruction", "BinaryBannerScroll", "BannerSwipe", "GlitchOut"]
+
+    return (
+        True,
+        {
+            "displayEnabled": bool(prop("EnableDisplay", False)),
+            "brightnessIndex": raw_bright,
+            "brightness": BRIGHTNESS_LEVELS[raw_bright],
+            "builtinsEnabled": bool(prop("BuiltinsEnabled", True)),
+            "offWhenUnplugged": bool(prop("OffWhenUnplugged", True)),
+            "offWhenSuspended": bool(prop("OffWhenSuspended", True)),
+            "offWhenLidClosed": bool(prop("OffWhenLidClosed", True)),
+            "builtinAnimations": {
+                "boot": str(raw_builtins[0]),
+                "awake": str(raw_builtins[1]),
+                "sleep": str(raw_builtins[2]),
+                "shutdown": str(raw_builtins[3]),
+            },
+        },
+        "",
+    )
+
+
+def get_status() -> dict[str, Any]:
+    ensure_dirs()
+    installed = shutil.which(ASUSCTL_BIN) is not None or Path(ASUSCTL_BIN).is_file()
+    available, hw, err = query_dbus_props() if installed else (False, {}, "asusctl is not installed")
+    state = load_state()
+    running = is_player_running()
+
+    status: dict[str, Any] = {
+        "installed": installed,
+        "available": available,
+        "error": err,
+        "displayEnabled": hw.get("displayEnabled", False),
+        "brightnessIndex": hw.get("brightnessIndex", 2),
+        "brightness": hw.get("brightness", "med"),
+        "builtinsEnabled": hw.get("builtinsEnabled", True),
+        "offWhenUnplugged": hw.get("offWhenUnplugged", True),
+        "offWhenSuspended": hw.get("offWhenSuspended", True),
+        "offWhenLidClosed": hw.get("offWhenLidClosed", True),
+        "builtinAnimations": hw.get(
+            "builtinAnimations",
+            {
+                "boot": "GlitchConstruction",
+                "awake": "BinaryBannerScroll",
+                "sleep": "BannerSwipe",
+                "shutdown": "GlitchOut",
+            },
+        ),
+        "activePath": str(state.get("activePath", "")),
+        "activeName": str(state.get("activeName", "")),
+        "activeMode": str(state.get("activeMode", "builtin")),
+        "activeKind": str(state.get("activeKind", "builtin")),
+        "scale": float(state.get("scale", 1.0)),
+        "angle": float(state.get("angle", 0.0)),
+        "xPos": float(state.get("xPos", 0.0)),
+        "yPos": float(state.get("yPos", 0.0)),
+        "mediaBright": float(state.get("mediaBright", 1.0)),
+        "playerRunning": running,
+        "userDir": str(USER_ASSETS_DIR),
+        "builtinChoices": BUILTIN_CHOICES,
+    }
+    return status
+
+
+def run_asusctl(args: list[str], timeout: float = 10.0) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            [ASUSCTL_BIN, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except OSError as exc:
+        return False, str(exc)
+    except subprocess.TimeoutExpired:
+        return False, "asusctl command timed out"
+
+    combined = "\n".join(s for s in [proc.stdout.strip(), proc.stderr.strip()] if s)
+    if proc.returncode != 0 or re.search(r"^Error:", combined, flags=re.MULTILINE):
+        first_err = combined.splitlines()[0] if combined else f"asusctl failed ({proc.returncode})"
+        return False, first_err
+    return True, combined
+
+
+def ensure_png_for_image(path: Path) -> tuple[Path | None, str]:
+    if path.suffix.lower() == ".png":
+        return path, ""
+    if not MAGICK_BIN:
+        return None, "ImageMagick (magick) is required to convert non-PNG images"
+    ensure_dirs()
+    stat = path.stat()
+    key = hashlib.sha256(f"{path.resolve()}:{stat.st_mtime_ns}:{stat.st_size}".encode()).hexdigest()[:16]
+    out_path = CACHE_DIR / f"{key}.png"
+    if not out_path.is_file():
+        try:
+            proc = subprocess.run(
+                [
+                    MAGICK_BIN,
+                    str(path),
+                    "-auto-orient",
+                    "-resize",
+                    "512x512>",
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, f"Failed to convert image: {exc}"
+        if proc.returncode != 0 or not out_path.is_file():
+            return None, (proc.stderr or proc.stdout).strip() or "Failed to convert image to PNG"
+    return out_path, ""
+
+
+def spawn_gif_player(cmd: list[str]) -> tuple[bool, int | None, str]:
+    ensure_dirs()
+    with tempfile.TemporaryFile(mode="w+b") as probe_log:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=probe_log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return False, None, str(exc)
+
+        # Wait briefly to catch immediate validation errors from asusctl
+        # (asusctl exits 0 even when printing "Error: ..." on unsupported pixel-gif dimensions).
+        deadline = time.monotonic() + 0.30
+        while time.monotonic() < deadline:
+            rc = proc.poll()
+            if rc is not None:
+                probe_log.seek(0)
+                out = probe_log.read().decode("utf-8", errors="replace").strip()
+                first_line = out.splitlines()[0] if out else f"asusctl exited immediately ({rc})"
+                return False, None, first_line
+            time.sleep(0.03)
+
+        PID_FILE.write_text(f"{proc.pid}\n", encoding="utf-8")
+        return True, proc.pid, ""
+
+
+def apply_media(
+    raw_path: str,
+    mode: str = "auto",
+    scale: float = 1.0,
+    angle: float = 0.0,
+    x_pos: float = 0.0,
+    y_pos: float = 0.0,
+    media_bright: float = 1.0,
+) -> tuple[bool, str]:
+    path = Path(raw_path).expanduser()
+    if not path.is_file():
+        return False, f"File not found: {raw_path}"
+    resolved = path.resolve()
+    if resolved.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        return False, f"Unsupported file format: {resolved.suffix}"
+
+    scale = clamp(scale, 0.1, 3.0)
+    angle = clamp(angle, -3.1416, 3.1416)
+    x_pos = clamp(x_pos, -50.0, 50.0)
+    y_pos = clamp(y_pos, -50.0, 50.0)
+    media_bright = clamp(media_bright, 0.05, 1.0)
+
+    meta = inspect_media(resolved)
+    chosen_mode = meta["recommendedMode"] if mode == "auto" else mode
+    if chosen_mode not in ("pixel", "scaled"):
+        chosen_mode = meta["recommendedMode"]
+
+    stop_player()
+
+    ok, err = run_asusctl(["anime", "--enable-display", "true", "--enable-powersave-anim", "false"])
+    if not ok:
+        return False, err
+
+    actual_mode = chosen_mode
+
+    if meta["kind"] == "gif":
+        if chosen_mode == "pixel":
+            cmd = [
+                ASUSCTL_BIN,
+                "anime",
+                "pixel-gif",
+                "--path",
+                str(resolved),
+                "--bright",
+                f"{media_bright:.2f}",
+                "--loops",
+                "0",
+            ]
+            ok, _pid, err = spawn_gif_player(cmd)
+            if not ok and mode == "auto":
+                actual_mode = "scaled"
+                cmd = [
+                    ASUSCTL_BIN,
+                    "anime",
+                    "gif",
+                    "--path",
+                    str(resolved),
+                    "--scale",
+                    f"{scale:.2f}",
+                    "--x-pos",
+                    f"{x_pos:.2f}",
+                    "--y-pos",
+                    f"{y_pos:.2f}",
+                    "--angle",
+                    f"{angle:.3f}",
+                    "--bright",
+                    f"{media_bright:.2f}",
+                    "--loops",
+                    "0",
+                ]
+                ok, _pid, err = spawn_gif_player(cmd)
+        else:
+            cmd = [
+                ASUSCTL_BIN,
+                "anime",
+                "gif",
+                "--path",
+                str(resolved),
+                "--scale",
+                f"{scale:.2f}",
+                "--x-pos",
+                f"{x_pos:.2f}",
+                "--y-pos",
+                f"{y_pos:.2f}",
+                "--angle",
+                f"{angle:.3f}",
+                "--bright",
+                f"{media_bright:.2f}",
+                "--loops",
+                "0",
+            ]
+            ok, _pid, err = spawn_gif_player(cmd)
+
+        if not ok:
+            return False, err
+    else:
+        png_path, conv_err = ensure_png_for_image(resolved)
+        if png_path is None:
+            return False, conv_err
+
+        if chosen_mode == "pixel":
+            ok, err = run_asusctl(
+                [
+                    "anime",
+                    "pixel-image",
+                    "--path",
+                    str(png_path),
+                    "--bright",
+                    f"{media_bright:.2f}",
+                ]
+            )
+            if not ok and mode == "auto":
+                actual_mode = "scaled"
+                ok, err = run_asusctl(
+                    [
+                        "anime",
+                        "image",
+                        "--path",
+                        str(png_path),
+                        "--scale",
+                        f"{scale:.2f}",
+                        "--x-pos",
+                        f"{x_pos:.2f}",
+                        "--y-pos",
+                        f"{y_pos:.2f}",
+                        "--angle",
+                        f"{angle:.3f}",
+                        "--bright",
+                        f"{media_bright:.2f}",
+                    ]
+                )
+        else:
+            ok, err = run_asusctl(
+                [
+                    "anime",
+                    "image",
+                    "--path",
+                    str(png_path),
+                    "--scale",
+                    f"{scale:.2f}",
+                    "--x-pos",
+                    f"{x_pos:.2f}",
+                    "--y-pos",
+                    f"{y_pos:.2f}",
+                    "--angle",
+                    f"{angle:.3f}",
+                    "--bright",
+                    f"{media_bright:.2f}",
+                ]
+            )
+        if not ok:
+            return False, err
+
+    save_state(
+        {
+            "activePath": str(resolved),
+            "activeName": pretty_name(resolved),
+            "activeMode": actual_mode,
+            "activeKind": meta["kind"],
+            "scale": scale,
+            "angle": angle,
+            "xPos": x_pos,
+            "yPos": y_pos,
+            "mediaBright": media_bright,
+        }
+    )
+    return True, ""
+
+
+def import_file(raw_path: str) -> tuple[Path | None, str]:
+    ensure_dirs()
+    src = Path(raw_path).expanduser()
+    if not src.is_file():
+        return None, f"File not found: {raw_path}"
+    resolved = src.resolve()
+    if resolved.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        return None, f"Unsupported file format: {resolved.suffix}"
+
+    # If already inside user or system library, use directly.
+    for root in (USER_ASSETS_DIR.resolve(), SYSTEM_ASSETS_DIR.resolve()):
+        try:
+            resolved.relative_to(root)
+            return resolved, ""
+        except ValueError:
+            pass
+
+    dest = USER_ASSETS_DIR / resolved.name
+    if dest.exists():
+        stem = resolved.stem
+        suffix = resolved.suffix
+        counter = 2
+        while dest.exists():
+            dest = USER_ASSETS_DIR / f"{stem}-{counter}{suffix}"
+            counter += 1
+    try:
+        shutil.copy2(resolved, dest)
+    except OSError as exc:
+        return None, f"Failed to copy file: {exc}"
+    return dest.resolve(), ""
+
+
+def delete_user_file(raw_path: str) -> tuple[bool, str]:
+    ensure_dirs()
+    target = Path(raw_path).expanduser().resolve()
+    user_root = USER_ASSETS_DIR.resolve()
+    try:
+        target.relative_to(user_root)
+    except ValueError:
+        return False, "Only files inside your custom AniMe Matrix folder can be deleted"
+    if not target.is_file():
+        return False, "File not found"
+
+    state = load_state()
+    if state.get("activePath") == str(target):
+        stop_player()
+        run_asusctl(["anime", "--clear"])
+        state["activePath"] = ""
+        state["activeName"] = ""
+        state["activeMode"] = "clear"
+        state["activeKind"] = "clear"
+        save_state(state)
+
+    try:
+        target.unlink()
+    except OSError as exc:
+        return False, str(exc)
+    return True, ""
+
+
+def cycle_asset(delta: int, category: str = "") -> tuple[bool, str]:
+    catalog = list_assets()
+    items = catalog["items"]
+    if category and category != "all":
+        items = [it for it in items if it["category"] == category]
+    if not items:
+        return False, "No AniMe Matrix animations found"
+
+    state = load_state()
+    current = state.get("activePath", "")
+    idx = -1
+    for i, item in enumerate(items):
+        if item["path"] == current:
+            idx = i
+            break
+    next_idx = (idx + delta) % len(items) if idx >= 0 else (0 if delta >= 0 else len(items) - 1)
+    chosen = items[next_idx]
+    return apply_media(
+        chosen["path"],
+        mode="auto",
+        scale=float(state.get("scale", 1.0)),
+        angle=float(state.get("angle", 0.0)),
+        x_pos=float(state.get("xPos", 0.0)),
+        y_pos=float(state.get("yPos", 0.0)),
+        media_bright=float(state.get("mediaBright", 1.0)),
+    )
+
+
+def restore_if_needed() -> tuple[bool, str]:
+    status = get_status()
+    if not status["available"]:
+        return True, ""
+    if not status["displayEnabled"] or status["builtinsEnabled"]:
+        return True, ""
+    active_path = status["activePath"]
+    if not active_path or not Path(active_path).is_file():
+        return True, ""
+    if status["activeKind"] == "gif" and status["playerRunning"]:
+        return True, ""
+    return apply_media(
+        active_path,
+        mode=status["activeMode"] if status["activeMode"] in ("pixel", "scaled") else "auto",
+        scale=status["scale"],
+        angle=status["angle"],
+        x_pos=status["xPos"],
+        y_pos=status["yPos"],
+        media_bright=status["mediaBright"],
+    )
+
+
+def emit(data: dict[str, Any], exit_code: int = 0) -> int:
+    print(json.dumps(data))
+    return exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="animatrix-ctl")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status")
+    sub.add_parser("list")
+
+    p_apply = sub.add_parser("apply")
+    p_apply.add_argument("path")
+    p_apply.add_argument("--mode", choices=["auto", "pixel", "scaled"], default="auto")
+    p_apply.add_argument("--scale", type=float, default=1.0)
+    p_apply.add_argument("--angle", type=float, default=0.0)
+    p_apply.add_argument("--x", type=float, default=0.0)
+    p_apply.add_argument("--y", type=float, default=0.0)
+    p_apply.add_argument("--bright", type=float, default=1.0)
+
+    p_import = sub.add_parser("import")
+    p_import.add_argument("path")
+
+    sub.add_parser("pick")
+
+    p_del = sub.add_parser("delete-user")
+    p_del.add_argument("path")
+
+    p_next = sub.add_parser("next")
+    p_next.add_argument("--category", default="")
+
+    p_prev = sub.add_parser("prev")
+    p_prev.add_argument("--category", default="")
+
+    p_disp = sub.add_parser("display")
+    p_disp.add_argument("state", choices=["on", "off", "toggle"])
+
+    p_bright = sub.add_parser("brightness")
+    p_bright.add_argument("level", choices=BRIGHTNESS_LEVELS)
+
+    p_builtins = sub.add_parser("builtins")
+    p_builtins.add_argument("state", choices=["on", "off"])
+
+    p_set_b = sub.add_parser("set-builtins")
+    p_set_b.add_argument("--boot", choices=BUILTIN_CHOICES["boot"], required=True)
+    p_set_b.add_argument("--awake", choices=BUILTIN_CHOICES["awake"], required=True)
+    p_set_b.add_argument("--sleep", choices=BUILTIN_CHOICES["sleep"], required=True)
+    p_set_b.add_argument("--shutdown", choices=BUILTIN_CHOICES["shutdown"], required=True)
+
+    p_pf = sub.add_parser("power-flag")
+    p_pf.add_argument("flag", choices=["unplugged", "suspended", "lid"])
+    p_pf.add_argument("state", choices=["on", "off"])
+
+    sub.add_parser("clear")
+    sub.add_parser("open-folder")
+    sub.add_parser("restore")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "status":
+        return emit(get_status())
+
+    if args.cmd == "list":
+        return emit(list_assets())
+
+    if args.cmd == "apply":
+        ok, err = apply_media(
+            args.path,
+            mode=args.mode,
+            scale=args.scale,
+            angle=args.angle,
+            x_pos=args.x,
+            y_pos=args.y,
+            media_bright=args.bright,
+        )
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    if args.cmd == "import":
+        imported, err = import_file(args.path)
+        if imported is None:
+            res = get_status()
+            res["ok"] = False
+            res["error"] = err
+            return emit(res, 1)
+        state = load_state()
+        ok, err = apply_media(
+            str(imported),
+            mode="auto",
+            scale=float(state.get("scale", 1.0)),
+            angle=float(state.get("angle", 0.0)),
+            x_pos=float(state.get("xPos", 0.0)),
+            y_pos=float(state.get("yPos", 0.0)),
+            media_bright=float(state.get("mediaBright", 1.0)),
+        )
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    if args.cmd == "pick":
+        if not FILE_SELECT_BIN:
+            res = get_status()
+            res["ok"] = False
+            res["error"] = "omarchy-file-select is not available"
+            return emit(res, 1)
+        try:
+            picked = subprocess.run(
+                [
+                    FILE_SELECT_BIN,
+                    "--title",
+                    "Choose AniMe Matrix animation or image",
+                    "--extensions",
+                    "gif png jpg jpeg webp bmp",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=600,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            res = get_status()
+            res["ok"] = False
+            res["error"] = str(exc)
+            return emit(res, 1)
+        if picked.returncode != 0 or not picked.stdout.strip():
+            res = get_status()
+            res["ok"] = True
+            res["cancelled"] = True
+            return emit(res, 0)
+        chosen_file = picked.stdout.strip().splitlines()[0].strip()
+        imported, err = import_file(chosen_file)
+        if imported is None:
+            res = get_status()
+            res["ok"] = False
+            res["error"] = err
+            return emit(res, 1)
+        state = load_state()
+        ok, err = apply_media(
+            str(imported),
+            mode="auto",
+            scale=float(state.get("scale", 1.0)),
+            angle=float(state.get("angle", 0.0)),
+            x_pos=float(state.get("xPos", 0.0)),
+            y_pos=float(state.get("yPos", 0.0)),
+            media_bright=float(state.get("mediaBright", 1.0)),
+        )
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    if args.cmd == "delete-user":
+        ok, err = delete_user_file(args.path)
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    if args.cmd in ("next", "prev"):
+        ok, err = cycle_asset(1 if args.cmd == "next" else -1, category=args.category)
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    if args.cmd == "display":
+        current = get_status()
+        target_on = (
+            (not current["displayEnabled"])
+            if args.state == "toggle"
+            else (args.state == "on")
+        )
+        if not target_on:
+            stop_player()
+            ok, err = run_asusctl(["anime", "--enable-display", "false"])
+        else:
+            ok, err = run_asusctl(["anime", "--enable-display", "true"])
+            if ok and not current["builtinsEnabled"] and current["activePath"] and Path(current["activePath"]).is_file():
+                ok, err = apply_media(
+                    current["activePath"],
+                    mode=current["activeMode"] if current["activeMode"] in ("pixel", "scaled") else "auto",
+                    scale=current["scale"],
+                    angle=current["angle"],
+                    x_pos=current["xPos"],
+                    y_pos=current["yPos"],
+                    media_bright=current["mediaBright"],
+                )
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    if args.cmd == "brightness":
+        ok, err = run_asusctl(["anime", "--brightness", args.level])
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    if args.cmd == "builtins":
+        enable_b = args.state == "on"
+        if enable_b:
+            stop_player()
+            ok, err = run_asusctl(["anime", "--enable-display", "true", "--enable-powersave-anim", "true"])
+            if ok:
+                state = load_state()
+                state["activeMode"] = "builtin"
+                state["activeKind"] = "builtin"
+                save_state(state)
+        else:
+            ok, err = run_asusctl(["anime", "--enable-powersave-anim", "false"])
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    if args.cmd == "set-builtins":
+        stop_player()
+        ok, err = run_asusctl(
+            [
+                "anime",
+                "set-builtins",
+                "--boot",
+                args.boot,
+                "--awake",
+                args.awake,
+                "--sleep",
+                args.sleep,
+                "--shutdown",
+                args.shutdown,
+                "--set",
+                "true",
+            ]
+        )
+        if ok:
+            ok, err = run_asusctl(["anime", "--enable-display", "true", "--enable-powersave-anim", "true"])
+        if ok:
+            state = load_state()
+            state["activeMode"] = "builtin"
+            state["activeKind"] = "builtin"
+            save_state(state)
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    if args.cmd == "power-flag":
+        flag_map = {
+            "unplugged": "--off-when-unplugged",
+            "suspended": "--off-when-suspended",
+            "lid": "--off-when-lid-closed",
+        }
+        val = "true" if args.state == "on" else "false"
+        ok, err = run_asusctl(["anime", flag_map[args.flag], val])
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    if args.cmd == "clear":
+        stop_player()
+        ok, err = run_asusctl(["anime", "--enable-powersave-anim", "false", "--clear"])
+        if ok:
+            state = load_state()
+            state["activePath"] = ""
+            state["activeName"] = ""
+            state["activeMode"] = "clear"
+            state["activeKind"] = "clear"
+            save_state(state)
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    if args.cmd == "open-folder":
+        ensure_dirs()
+        xdg = shutil.which("xdg-open")
+        if not xdg:
+            return emit({"ok": False, "error": "xdg-open not found"}, 1)
+        subprocess.Popen(
+            [xdg, str(USER_ASSETS_DIR)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return emit({"ok": True, "userDir": str(USER_ASSETS_DIR)})
+
+    if args.cmd == "restore":
+        ok, err = restore_if_needed()
+        res = get_status()
+        res["ok"] = ok
+        if err:
+            res["error"] = err
+        return emit(res, 0 if ok else 1)
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
